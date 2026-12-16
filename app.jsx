@@ -72,17 +72,12 @@ function stop(){
 function exit(){stop();setPhase('');setLesson(null);setConfig(read('config',{provider:'OpenAI',key:'',name:'',lang:'pt-BR'}));go(read('config',{}).key?'home':'setup');show(false)}
 function speak(text,next,lang=config.lang){
  const id=run.current
- const chunks=text.match(/.{1,150}(?:[.!?]\s+|\s+|$)|.{1,150}/g)||[]
- function play(){
- if(run.current!==id)return
- if(!chunks.length)return next()
  if(!window.speechSynthesis){warn(t('Voz indisponível. Use os controles.','Speech unavailable. Use controls.'));return}
- const u=new SpeechSynthesisUtterance(chunks.shift())
- u.lang=lang;u.rate=.96;u.onend=play
+ const u=new SpeechSynthesisUtterance(text)
+ u.lang=lang;u.rate=.96
+ u.onend=()=>{if(id===run.current)next()}
  u.onerror=()=>{if(id===run.current)warn(t('Áudio indisponível. Tente repetir ou avance.','Audio unavailable. Replay or continue.'))}
  speechSynthesis.speak(u)
- }
- play()
 }
 function listen(l,i,end=false){
  const id=run.current
