@@ -50,14 +50,31 @@ return <svg className="art" viewBox="0 0 500 370" aria-hidden="true">
 function App(){
 const [config,setConfig]=useState(()=>read('config',{provider:'OpenAI',key:'',name:'',lang:'pt-BR'}))
 const [screen,go]=useState(config.key&&config.name?'home':'setup')
+const [projects,setProjects]=useState(()=>{
+ let saved=read('projects',[]),oldHistory=read('history',[])
+ if(!Array.isArray(saved))saved=[]
+ if(!Array.isArray(oldHistory))oldHistory=[]
+ if(oldHistory.some(h=>!h.projectId)){
+  if(!saved.some(p=>p.id==='legacy'))saved=[...saved,{id:'legacy',name:'Estudos anteriores',lang:oldHistory.find(h=>h.lang)?.lang||config.lang,contentLength:'medium',questionCount:3}]
+  save('history',oldHistory.map(h=>h.projectId?h:{...h,projectId:'legacy'}))
+ }
+ if(saved.length)save('projects',saved)
+ return saved
+})
 const [history,setHistory]=useState(()=>read('history',[]))
 const [visible,show]=useState(false),[topic,setTopic]=useState(''),[lesson,setLesson]=useState(null)
 const [phase,setPhase]=useState(''),[index,setIndex]=useState(0),[answer,setAnswer]=useState(''),[message,setMessage]=useState(''),[notice,warn]=useState(''),[paused,pause]=useState(false)
+const [activeProjectId,setActiveProjectId]=useState(null),[studyLang,setStudyLang]=useState(config.lang)
+const studyLangRef=useRef(config.lang)
+const [projectDraft,setProjectDraft]=useState(null),[editingProjectId,setEditingProjectId]=useState(null)
+const [studyLength,setStudyLength]=useState('medium'),[studyQuestionCount,setStudyQuestionCount]=useState(3)
 const run=useRef(0),mic=useRef(),request=useRef(),resume=useRef(),retry=useRef()
 const preview=lesson===demo&&screen==='session'
-const en=config.lang==='en-US'&&!preview
+const en=(screen==='session'?studyLang:config.lang)==='en-US'&&!preview
 const t=(pt,english)=>en?english:pt
 const busy=phase==='loading'
+const activeProject=projects.find(p=>p.id===activeProjectId)
+function setStudyLanguage(lang){studyLangRef.current=lang;setStudyLang(lang)}
 useEffect(()=>{document.documentElement.lang=en?'en-US':'pt-BR';window.scrollTo(0,0)},[screen,en])
 useEffect(()=>{
  if(screen!=='session')return
@@ -69,8 +86,34 @@ useEffect(()=>{
 function stop(){
  run.current++;mic.current?.abort();mic.current=null;window.speechSynthesis?.cancel();request.current?.abort();pause(false);warn('')
 }
-function exit(){stop();setPhase('');setLesson(null);setConfig(read('config',{provider:'OpenAI',key:'',name:'',lang:'pt-BR'}));go(read('config',{}).key?'home':'setup');show(false)}
-function speak(text,next,lang=config.lang){
+function exit(){stop();setPhase('');setLesson(null);setConfig(read('config',{provider:'OpenAI',key:'',name:'',lang:'pt-BR'}));go(activeProjectId?'project':read('config',{}).key?'home':'setup');show(false)}
+function openProjectForm(project=null){
+ setEditingProjectId(project?.id||null)
+ setProjectDraft(project?{...project}:{name:'',lang:config.lang,contentLength:'medium',questionCount:3})
+ go('project-form')
+}
+function saveProject(e){
+ e.preventDefault()
+ const project={...projectDraft,name:projectDraft.name.trim(),questionCount:Number(projectDraft.questionCount)}
+ if(editingProjectId){
+  const updated=projects.map(p=>p.id===editingProjectId?project:p)
+  save('projects',updated);setProjects(updated)
+ }else{
+  project.id='project-'+Date.now()+'-'+Math.random().toString(36).slice(2,8)
+  const updated=[...projects,project]
+  save('projects',updated);setProjects(updated);setActiveProjectId(project.id)
+ }
+ if(editingProjectId)setActiveProjectId(editingProjectId)
+ go('project')
+}
+function beginStudy(){
+ if(!activeProject)return
+ setTopic('')
+ setStudyLength(activeProject.contentLength||'medium')
+ setStudyQuestionCount(activeProject.questionCount||3)
+ go('new')
+}
+function speak(text,next,lang=studyLangRef.current){
  const id=run.current
  if(!window.speechSynthesis){warn(t('Voz indisponível. Use os controles.','Speech unavailable. Use controls.'));return}
  const u=new SpeechSynthesisUtterance(text)
@@ -84,7 +127,7 @@ function listen(l,i,end=false){
  setPhase(end?'done':'answer')
  if(!Recognition){warn(t('Use o teclado ou os botões.','Use the keyboard or buttons.'));return}
  const rec=mic.current=new Recognition()
- rec.lang=l===demo?'pt-BR':config.lang
+ rec.lang=l===demo?'pt-BR':studyLangRef.current
  let heard=false
  const failed=()=>{if(id===run.current&&!heard)warn(t('Não ouvi. Confira o microfone ou use os controles.','No speech detected. Check your microphone or use controls.'))}
  rec.onend=failed;rec.onerror=failed
@@ -101,13 +144,13 @@ function listen(l,i,end=false){
  }
  try{rec.start()}catch{failed()}
 }
-function start(l){
- stop();go('session');setLesson(l);setPhase('reading');setIndex(0);setAnswer('');resume.current=()=>start(l)
- speak(l.text,()=>question(l,0),l===demo?'pt-BR':config.lang)
+function start(l,lang=l===demo?'pt-BR':l.lang||activeProject?.lang||studyLangRef.current){
+ stop();go('session');setLesson(l);setPhase('reading');setIndex(0);setAnswer('');setStudyLanguage(lang);resume.current=()=>start(l,lang)
+ speak(l.text,()=>question(l,0),lang)
 }
 function question(l,i){
  stop();setIndex(i);setAnswer('');setPhase('question');resume.current=()=>question(l,i)
- speak(l.questions[i].question,()=>listen(l,i),l===demo?'pt-BR':config.lang)
+ speak(l.questions[i].question,()=>listen(l,i),l===demo?'pt-BR':studyLangRef.current)
 }
 async function job(fn,again){
  stop();setPhase('loading');retry.current=again
@@ -118,12 +161,18 @@ async function job(fn,again){
  setPhase('error');warn(['400','401','403'].includes(e.message)?t('Confira a chave e o acesso ao modelo.','Check your key and model access.'):e.message==='429'?t('Limite de uso atingido.','Usage limit reached.'):t('Falha ao consultar a IA. Verifique a conexão e tente novamente.','AI request failed. Check your connection and retry.'))}
 }
 function generate(theme,more=false){
- go('session');setLesson(null);setTopic(theme)
+ const project=projects.find(p=>p.id===activeProjectId)
+ if(!project)return
+ const lang=project.lang
+ const lengthWords={short:100,medium:170,long:280}[studyLength]||170
+ const questionCount=Number(studyQuestionCount)||3
+ const studyConfig={...config,lang}
+ go('session');setLesson(null);setTopic(theme);setStudyLanguage(lang)
  job(async signal=>{
- const l=await ask(config,'Create a spoken lesson of 170 words, plain prose and exactly three comprehension questions based on it. JSON {"title":"short title","text":"lesson","questions":[{"question":"...","answer":"reference answer"}]}. Topic: '+JSON.stringify(theme)+(more?' Teach a different, related concept as a follow-up.':''),signal)
+ const l=await ask(studyConfig,'Create a spoken lesson of about '+lengthWords+' words, plain prose and exactly '+questionCount+' comprehension questions based on it. JSON {"title":"short title","text":"lesson","questions":[{"question":"...","answer":"reference answer"}]}. Topic: '+JSON.stringify(theme)+(more?' Teach a different, related concept as a follow-up.':''),signal)
  const valid=s=>typeof s==='string'&&s.trim()
- if(!valid(l.title)||!valid(l.text)||!Array.isArray(l.questions)||l.questions.length!==3||!l.questions.every(q=>valid(q.question)&&valid(q.answer)))throw Error()
- return ()=>start(l)
+ if(!valid(l.title)||!valid(l.text)||!Array.isArray(l.questions)||l.questions.length!==questionCount||!l.questions.every(q=>valid(q.question)&&valid(q.answer)))throw Error()
+ return ()=>start({...l,projectId:project.id,lang,contentLength:studyLength,questionCount},lang)
  },()=>generate(theme,more))
 }
 function evaluate(l,i,a){
@@ -132,12 +181,12 @@ function evaluate(l,i,a){
  const q=l.questions[i]
  function feedback(f){
  stop();setPhase('feedback');setMessage(f)
- const play=()=>speak(f,()=>i===2?finish(l):question(l,i+1),l===demo?'pt-BR':config.lang)
+ const play=()=>speak(f,()=>i===l.questions.length-1?finish(l):question(l,i+1),l===demo?'pt-BR':studyLangRef.current)
  resume.current=play;play()
  }
  if(l===demo)return feedback((q.test.test(a.toLowerCase())?'Boa resposta! ':'Compare com o exemplo. ')+q.answer)
  job(async signal=>{
- const r=await ask(config,'Assess the student fairly by meaning. Say if correct, explain one improvement and give the correct idea in 40 words maximum. JSON {"feedback":"..."}. '+JSON.stringify({q,student:a}),signal)
+ const r=await ask({...config,lang:studyLangRef.current},'Assess the student fairly by meaning. Say if correct, explain one improvement and give the correct idea in 40 words maximum. JSON {"feedback":"..."}. '+JSON.stringify({q,student:a}),signal)
  if(typeof r.feedback!=='string'||!r.feedback.trim())throw Error()
  return ()=>feedback(r.feedback)
  },()=>evaluate(l,i,a))
@@ -145,18 +194,19 @@ function evaluate(l,i,a){
 function finish(l){
  stop()
  if(l!==demo){
- const h=[{lesson:l,date:Date.now(),lang:config.lang},...read('history',[])].slice(0,100)
+ const h=[{lesson:l,date:Date.now(),lang:studyLangRef.current,projectId:activeProjectId},...read('history',[])].slice(0,100)
  try{save('history',h);setHistory(h)}catch{warn(t('Histórico cheio.','History full.'))}
  }
  const f=l===demo?'Fim da demonstração. Diga repetir ou nova para configurar sua chave.':t('Estudo concluído! Diga repetir ou nova para continuar no assunto.','Lesson complete! Say repeat or new to continue this topic.')
- setPhase('ending');setMessage(f);resume.current=()=>speak(f,()=>listen(l,2,true))
+ setPhase('ending');setMessage(f);resume.current=()=>speak(f,()=>listen(l,l.questions.length-1,true))
  resume.current()
 }
-const setup=screen==='setup',profile=screen==='profile',home=screen==='home',session=screen==='session'
+const setup=screen==='setup',profile=screen==='profile',home=screen==='home',session=screen==='session',projectPage=screen==='project',projectForm=screen==='project-form'
 const done=['ending','done'].includes(phase)
-const suggestions=en?['English for interviews','How GPS works','The Roman Empire','React hooks']:['Inglês para entrevistas','Como funciona o GPS','O Império Romano','Hooks do React']
+const suggestionLang=screen==='new'?activeProject?.lang:session?studyLang:config.lang
+const suggestions=suggestionLang==='en-US'?['English for interviews','How GPS works','The Roman Empire','React hooks']:['Inglês para entrevistas','Como funciona o GPS','O Império Romano','Hooks do React']
 return <><header><strong><span className="brand"><AudioLines/></span>FluentMiles</strong>
-{home?<button className="flat" onClick={()=>go('setup')}><Settings/>{t('Configurações','Settings')}</button>:(!setup||read('config',{}).key)?<button className="flat" onClick={exit}><ArrowLeft/>{session?t('Sair','Exit'):t('Voltar','Back')}</button>:<span className="tip"><Headphones/>{t('Estudo por voz','Voice learning')}</span>}</header>
+{home?<button className="flat" onClick={()=>go('setup')}><Settings/>{t('Configurações','Settings')}</button>:(!setup||read('config',{}).key)?<button className="flat" onClick={()=>session?exit():go(projectPage?'home':screen==='new'?'project':projectForm?(editingProjectId?'project':'home'):'home')}><ArrowLeft/>{session?t('Sair','Exit'):t('Voltar','Back')}</button>:<span className="tip"><Headphones/>{t('Estudo por voz','Voice learning')}</span>}</header>
 <main className={setup||profile?'split':''}>
 {(setup||profile)&&<aside><small>FLUENTMILES</small><h1>{t('Aprenda em','Learn on')}<br/>{t('movimento.','the move.')}</h1><p>{t('Ouça uma aula, responda em voz alta e receba feedback enquanto se exercita.','Listen, answer out loud and get feedback while you exercise.')}</p><Landscape/></aside>}
 <section>
@@ -170,15 +220,17 @@ return <><header><strong><span className="brand"><AudioLines/></span>FluentMiles
 <button className="primary" disabled={!config.key}>{t('Continuar','Continue')} <ArrowRight/></button>
 {read('config',{}).key?<button type="button" className="flat center" onClick={()=>{localStorage.removeItem('fm:config');exit()}}><Trash2/>{t('Remover chave e perfil','Remove key and profile')}</button>:<button type="button" className="flat center" onClick={()=>start(demo)}><Play/>Testar sem chave</button>}
 </form>:<form onSubmit={e=>{e.preventDefault();save('config',config);go('home')}}><h2>{t('Seu perfil','Your profile')}</h2><label htmlFor="name">{t('Nome','Name')}</label><input id="name" required value={config.name} onChange={e=>setConfig({...config,name:e.target.value})}/><label>{t('Idioma do estudo','Study language')}</label><div className="choices">{['pt-BR','en-US'].map((lang,i)=><button type="button" key={lang} aria-pressed={lang===config.lang} onClick={()=>setConfig({...config,lang})}>{i?'English':'Português'}</button>)}</div><button className="primary" disabled={!config.name.trim()}>{t('Salvar e começar','Save and start')}<ArrowRight/></button></form>}</>}
-{home&&<><h2>{t('Olá','Hi')}, {config.name}!</h2><button className="primary" onClick={()=>{setTopic('');go('new')}}><Plus/>{t('Iniciar novo estudo','Start new lesson')}</button><h3><History/>{t('Histórico','History')}</h3>{!history.length&&<p>{t('Suas aulas concluídas aparecerão aqui.','Completed lessons will appear here.')}</p>}{history.map(h=><button className="row" key={h.date} onClick={()=>{setConfig({...config,lang:h.lang});start(h.lesson)}}><BookOpen/><span>{h.lesson.title}<time>{new Date(h.date).toLocaleDateString(config.lang)} · {h.lang}</time></span><ChevronRight/></button>)}</>}
-{screen==='new'&&<form onSubmit={e=>{e.preventDefault();generate(topic)}}><h2>{t('O que você quer estudar?','What would you like to study?')}</h2><textarea required value={topic} onChange={e=>setTopic(e.target.value)} placeholder={t('Digite um assunto…','Enter a topic…')}/><div className="chips">{suggestions.map(s=><button key={s} type="button" onClick={()=>setTopic(s)}>{s}</button>)}</div><p>{t('Use fones e mantenha a aba aberta e a tela ligada. Permita o microfone quando solicitado. O assunto e suas respostas serão enviados à IA.','Wear headphones, keep this tab visible and the screen on. Allow microphone access when asked. Your topic and answers go to the AI.')}</p><button className="primary" disabled={!topic.trim()}><Play/>{t('Iniciar estudo','Start lesson')}</button></form>}
+{home&&<><h2>{t('Olá','Hi')}, {config.name}!</h2><div className="section-heading"><h3>{t('Projetos','Projects')}</h3><button className="flat" onClick={()=>openProjectForm()}><Plus/>{t('Criar projeto','Create project')}</button></div>{!projects.length&&<p>{t('Crie um projeto para organizar seus estudos por assunto e idioma.','Create a project to organize your studies by topic and language.')}</p>}{projects.map(p=><div className="project-row" key={p.id}><button className="row" onClick={()=>{setActiveProjectId(p.id);go('project')}}><BookOpen/><span>{p.name}<time>{p.lang==='en-US'?'English':'Português'} · {history.filter(h=>h.projectId===p.id).length} {t('estudos','lessons')}</time></span><ChevronRight/></button><button className="flat" aria-label={t('Editar projeto','Edit project')} onClick={()=>openProjectForm(p)}><Settings/></button></div>)}</>}
+{projectPage&&activeProject&&<><h2>{activeProject.name}</h2><p>{t('Idioma de interação','Interaction language')}: {activeProject.lang==='en-US'?'English':'Português'}</p><div className="choices"><button className="primary" onClick={beginStudy}><Plus/>{t('Novo estudo','New study')}</button><button onClick={()=>openProjectForm(activeProject)}><Settings/>{t('Editar projeto','Edit project')}</button></div><h3><History/>{t('Estudos concluídos','Completed studies')}</h3>{!history.some(h=>h.projectId===activeProjectId)&&<p>{t('Seus estudos concluídos aparecerão aqui.','Your completed studies will appear here.')}</p>}{history.filter(h=>h.projectId===activeProjectId).map(h=><button className="row" key={h.date} onClick={()=>{setStudyLanguage(h.lang||activeProject.lang);start(h.lesson,h.lang||activeProject.lang)}}><BookOpen/><span>{h.lesson.title}<time>{new Date(h.date).toLocaleDateString(h.lang||activeProject.lang)} · {h.lang||activeProject.lang}</time></span><ChevronRight/></button>)}</>}
+{projectForm&&projectDraft&&<form onSubmit={saveProject}><h2>{t(editingProjectId?'Editar projeto':'Novo projeto',editingProjectId?'Edit project':'New project')}</h2><label htmlFor="project-name">{t('Nome do projeto','Project name')}</label><input id="project-name" required maxLength={60} value={projectDraft.name} onChange={e=>setProjectDraft({...projectDraft,name:e.target.value})}/><label>{t('Idioma de interação','Interaction language')}</label><div className="choices">{['pt-BR','en-US'].map((lang,i)=><button type="button" key={lang} aria-pressed={lang===projectDraft.lang} onClick={()=>setProjectDraft({...projectDraft,lang})}>{i?'English':'Português'}</button>)}</div><label htmlFor="default-length">{t('Tamanho padrão do conteúdo','Default content length')}</label><input id="default-length" className="range" type="range" min="1" max="3" step="1" value={['short','medium','long'].indexOf(projectDraft.contentLength||'medium')+1} onChange={e=>setProjectDraft({...projectDraft,contentLength:['short','medium','long'][Number(e.target.value)-1]})}/><p className="control-value">{t(({short:'Curto',medium:'Médio',long:'Longo'})[projectDraft.contentLength]||'Médio',({short:'Short',medium:'Medium',long:'Long'})[projectDraft.contentLength]||'Medium')}</p><label htmlFor="default-questions">{t('Número padrão de questões','Default number of questions')}</label><input id="default-questions" type="number" min="1" max="10" step="1" required value={projectDraft.questionCount||3} onChange={e=>setProjectDraft({...projectDraft,questionCount:e.target.value})}/><button className="primary" disabled={!projectDraft.name.trim()}><Check/>{t('Salvar projeto','Save project')}</button></form>}
+{screen==='new'&&activeProject&&<form onSubmit={e=>{e.preventDefault();generate(topic)}}><h2>{t('O que você quer estudar?','What would you like to study?')}</h2><p>{activeProject.name} · {activeProject.lang==='en-US'?'English':'Português'}</p><textarea required value={topic} onChange={e=>setTopic(e.target.value)} placeholder={t('Digite um assunto…','Enter a topic…')}/><div className="chips">{suggestions.map(s=><button key={s} type="button" onClick={()=>setTopic(s)}>{s}</button>)}</div><label htmlFor="study-length">{t('Tamanho do conteúdo','Content length')}</label><input id="study-length" className="range" type="range" min="1" max="3" step="1" value={['short','medium','long'].indexOf(studyLength)+1} onChange={e=>setStudyLength(['short','medium','long'][Number(e.target.value)-1])}/><p className="control-value">{t(({short:'Curto (~100 palavras)',medium:'Médio (~170 palavras)',long:'Longo (~280 palavras)'})[studyLength],({short:'Short (~100 words)',medium:'Medium (~170 words)',long:'Long (~280 words)'})[studyLength])}</p><label htmlFor="study-questions">{t('Número de questões','Number of questions')}</label><input id="study-questions" type="number" min="1" max="10" step="1" required value={studyQuestionCount} onChange={e=>setStudyQuestionCount(e.target.value)}/><p>{t('Use fones e mantenha a aba aberta e a tela ligada. Permita o microfone quando solicitado. O assunto e suas respostas serão enviados à IA.','Wear headphones, keep this tab visible and the screen on. Allow microphone access when asked. Your topic and answers go to the AI.')}</p><button className="primary" disabled={!topic.trim()}><Play/>{t('Iniciar estudo','Start lesson')}</button></form>}
 {session&&<><small>{preview?'DEMO · AVALIAÇÃO POR PALAVRAS-CHAVE':config.provider}</small><h2>{lesson?.title||topic}</h2>
 {busy&&<p>{lesson?t('Avaliando resposta…','Checking answer…'):t('Preparando aula…','Preparing lesson…')}</p>}
 {notice&&<p role="alert">{notice}</p>}
 {phase==='error'&&<button className="primary" onClick={()=>retry.current()}>{t('Tentar novamente','Retry')}</button>}
 {lesson&&!busy&&phase!=='error'&&<>
-{phase==='reading'?<><p>{lesson.text}</p><button onClick={()=>question(lesson,0)}>{t('Ir às perguntas','Go to questions')}</button></>:done?<><p>{message}</p><button className="primary" onClick={()=>start(lesson)}><RotateCcw/>{t('Repetir','Repeat')}</button><button className="wide" onClick={()=>preview?exit():generate(lesson.title,true)}>{preview?'Configurar IA':t('Nova aula relacionada','New related lesson')}</button></>:<><h3>{t('Pergunta','Question')} {index+1}/3</h3><p>{lesson.questions[index].question}</p>
-{phase==='feedback'?<><blockquote>{answer}</blockquote><p>{message}</p><button onClick={()=>index===2?finish(lesson):question(lesson,index+1)}>{t('Avançar','Continue')}</button></>:<form onSubmit={e=>{e.preventDefault();evaluate(lesson,index,answer)}}><div className="field"><input aria-label={t('Resposta','Answer')} placeholder={phase==='answer'&&!notice?t('Ouvindo…','Listening…'):t('Digite sua resposta','Type your answer')} value={answer} onFocus={()=>{stop();setPhase('typing')}} onChange={e=>setAnswer(e.target.value)}/><button aria-label={t('Enviar','Submit')}><Send/></button></div><div className="choices"><button type="button" onClick={()=>question(lesson,index)}><RotateCcw/>{t('Repetir','Repeat')}</button>{Recognition&&<button type="button" onClick={()=>{stop();listen(lesson,index)}}><Mic/>{t('Falar','Speak')}</button>}</div></form>}</>}
+{phase==='reading'?<><p>{lesson.text}</p><button onClick={()=>question(lesson,0)}>{t('Ir às perguntas','Go to questions')}</button></>:done?<><p>{message}</p><button className="primary" onClick={()=>start(lesson)}><RotateCcw/>{t('Repetir','Repeat')}</button><button className="wide" onClick={()=>preview?exit():generate(lesson.title,true)}>{preview?'Configurar IA':t('Nova aula relacionada','New related lesson')}</button></>:<><h3>{t('Pergunta','Question')} {index+1}/{lesson.questions.length}</h3><p>{lesson.questions[index].question}</p>
+{phase==='feedback'?<><blockquote>{answer}</blockquote><p>{message}</p><button onClick={()=>index===lesson.questions.length-1?finish(lesson):question(lesson,index+1)}>{t('Avançar','Continue')}</button></>:<form onSubmit={e=>{e.preventDefault();evaluate(lesson,index,answer)}}><div className="field"><input aria-label={t('Resposta','Answer')} placeholder={phase==='answer'&&!notice?t('Ouvindo…','Listening…'):t('Digite sua resposta','Type your answer')} value={answer} onFocus={()=>{stop();setPhase('typing')}} onChange={e=>setAnswer(e.target.value)}/><button aria-label={t('Enviar','Submit')}><Send/></button></div><div className="choices"><button type="button" onClick={()=>question(lesson,index)}><RotateCcw/>{t('Repetir','Repeat')}</button>{Recognition&&<button type="button" onClick={()=>{stop();listen(lesson,index)}}><Mic/>{t('Falar','Speak')}</button>}</div></form>}</>}
 {['reading','question','feedback','ending'].includes(phase)&&<button className="flat center" onClick={()=>{if(paused){pause(false);resume.current()}else{stop();pause(true)}}}>{paused?<><Play/>{t('Reiniciar trecho','Restart section')}</>:<><Pause/>{t('Pausar','Pause')}</>}</button>}
 </>}</>}
 </section></main></>}
